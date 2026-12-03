@@ -177,22 +177,29 @@ const createSale = async (req, res) => {
         throw new Error('El monto pagado es menor al total de la venta');
     }
 
-    const numeroTicket = await generateTicketNumber();
+    let createdSale;
 
-    const sale = new Sale({
-      numeroTicket,
-      empleado: req.user._id,
-      items: saleItems,
-      subtotal,
-      descuento: descuento || 0,
-      totalFinal,
-      metodoPago,
-      montoPagado,
-      vuelto: vuelto < 0 ? 0 : vuelto,
-      estado: 'completada'
-    });
+    // Reintentamos si dos ventas simultáneas generan el mismo número de ticket
+    for (let attempt = 0; attempt < 5 && !createdSale; attempt++) {
+      try {
+        const sale = new Sale({
+          numeroTicket: await generateTicketNumber(),
+          empleado: req.user._id,
+          items: saleItems,
+          subtotal,
+          descuento: descuento || 0,
+          totalFinal,
+          metodoPago,
+          montoPagado,
+          vuelto: vuelto < 0 ? 0 : vuelto,
+          estado: 'completada'
+        });
 
-    const createdSale = await sale.save();
+        createdSale = await sale.save();
+      } catch (error) {
+        if (error.code !== 11000 || attempt === 4) throw error;
+      }
+    }
 
     // Modificar los motivos de stock para incluir el nro de ticket
     stockMovements.forEach(sm => sm.motivo = `Venta ${createdSale.numeroTicket}`);

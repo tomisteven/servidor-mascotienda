@@ -226,49 +226,101 @@ const getTopProductsReport = async (req, res) => {
 // @route   GET /api/reports/summary
 const getDashboardSummary = async (req, res) => {
   try {
-    const todayStart = getArgStartOfDay();
-    
-    const matchStage = {
-      $match: {
-        fecha: { $gte: todayStart },
-        estado: 'completada'
-      }
+    const now = new Date();
+    const todayStart = getArgStartOfDay(now);
+    const tomorrowStart = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
+    const yesterdayStart = new Date(todayStart.getTime() - 24 * 60 * 60 * 1000);
+
+    // Totales de ventas para cualquier rango de fechas
+    const buildTotals = async (start, end) => {
+      const rows = await Sale.aggregate([
+        { $match: { fecha: { $gte: start, $lt: end }, estado: 'completada' } },
+        { $unwind: '$items' },
+        {
+          $group: {
+            _id: '$_id',
+            totalFinal: { $first: '$totalFinal' },
+            costoVenta: { $sum: { $multiply: ['$items.precioCompraHisto', '$items.cantidad'] } }
+          }
+        },
+        {
+          $group: {
+            _id: null,
+            ventas: { $sum: 1 },
+            facturacion: { $sum: '$totalFinal' },
+            costo: { $sum: '$costoVenta' }
+          }
+        }
+      ]);
+
+      const totals = rows[0] || { ventas: 0, facturacion: 0, costo: 0 };
+      const ganancia = totals.facturacion - totals.costo;
+
+      return {
+        ventas: totals.ventas,
+        facturacion: totals.facturacion,
+        costo: totals.costo,
+        ganancia,
+        ticketPromedio: totals.ventas > 0 ? totals.facturacion / totals.ventas : 0,
+        margen: totals.facturacion > 0 ? (ganancia / totals.facturacion) * 100 : 0
+      };
     };
 
-    const dailyStats = await Sale.aggregate([
-      matchStage,
-      { $unwind: '$items' },
-      {
-        $group: {
-          _id: '$_id',
-          totalFinal: { $first: '$totalFinal' },
-          costoVenta: { $sum: { $multiply: ['$items.precioCompraHisto', '$items.cantidad'] } }
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          totalVentas: { $sum: 1 },
-          montoTotal: { $sum: '$totalFinal' },
-          costoTotal: { $sum: '$costoVenta' }
-        }
-      }
+    const [y, m] = now.toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' }).split('-').map(Number);
+    const dayOfMonth = Number(now.toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' }).split('-')[2]);
+    const monthStart = new Date(Date.UTC(y, m - 1, 1, 3, 0, 0, 0));
+    const nextMonthStart = new Date(Date.UTC(y, m, 1, 3, 0, 0, 0));
+    const previousMonthStart = new Date(Date.UTC(y, m - 2, 1, 3, 0, 0, 0));
+    // Comparamos el mes en curso contra el mismo período del mes anterior
+    const previousMonthSamePeriodEnd = new Date(
+      Math.min(previousMonthStart.getTime() + dayOfMonth * 24 * 60 * 60 * 1000, monthStart.getTime())
+    );
+
+    const [hoy, ayer, mes, mesAnterior] = await Promise.all([
+      buildTotals(todayStart, tomorrowStart),
+      buildTotals(yesterdayStart, todayStart),
+      buildTotals(monthStart, nextMonthStart),
+      buildTotals(previousMonthStart, previousMonthSamePeriodEnd)
     ]);
 
-    const stats = dailyStats[0] || { totalVentas: 0, montoTotal: 0, costoTotal: 0 };
-    const gananciaHoy = stats.montoTotal - stats.costoTotal;
+    // Ventas por método de pago de hoy
+    const metodosPagoHoy = await Sale.aggregate([
+      { $match: { fecha: { $gte: todayStart, $lt: tomorrowStart }, estado: 'completada' } },
+      {
+        $group: {
+          _id: '$metodoPago',
+          total: { $sum: '$totalFinal' },
+          count: { $sum: 1 }
+        }
+      },
+      { $sort: { total: -1 } }
+    ]);
 
-    // Obtener productos mas vendidos de hoy
+    // Productos más vendidos de hoy, ordenados por facturación
     const topToday = await Sale.aggregate([
-      matchStage,
+      { $match: { fecha: { $gte: todayStart, $lt: tomorrowStart }, estado: 'completada' } },
       { $unwind: '$items' },
       {
         $group: {
           _id: '$items.producto',
-          cantidad: { $sum: '$items.cantidad' }
+          ingresos: { $sum: '$items.subtotal' },
+          cantidad: {
+            $sum: {
+              $cond: [{ $ne: ['$items.esVentaSuelta', true] }, '$items.cantidad', 0]
+            }
+          },
+          kilos: {
+            $sum: {
+              $cond: [
+                { $eq: ['$items.esVentaSuelta', true] },
+                { $ifNull: ['$items.kilosVendidos', 0] },
+                0
+              ]
+            }
+          }
         }
       },
-      { $sort: { cantidad: -1 } },
+      { $sort: { ingresos: -1 } },
       { $limit: 5 },
       {
         $lookup: {
@@ -281,69 +333,93 @@ const getDashboardSummary = async (req, res) => {
       { $unwind: '$producto' },
       {
         $project: {
+          _id: 1,
           nombre: '$producto.nombre',
-          cantidad: 1
+          sku: '$producto.sku',
+          ingresos: 1,
+          cantidad: 1,
+          kilos: 1
         }
       }
     ]);
 
     // Ventas por hora
     const ventasPorHora = await Sale.aggregate([
-      matchStage,
+      { $match: { fecha: { $gte: todayStart, $lt: tomorrowStart }, estado: 'completada' } },
       {
         $group: {
-          _id: { $hour: { date: '$fecha', timezone: 'America/Argentina/Buenos_Aires'} },
-          total: { $sum: '$totalFinal' }
+          _id: { $hour: { date: '$fecha', timezone: 'America/Argentina/Buenos_Aires' } },
+          total: { $sum: '$totalFinal' },
+          tickets: { $sum: 1 }
         }
       },
       { $sort: { _id: 1 } }
     ]);
 
-    // Datos del mes actual
-    const now = new Date();
-    const [y, m] = now.toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' }).split('-').map(Number);
-    const monthStart = new Date(Date.UTC(y, m - 1, 1, 3, 0, 0, 0));
-
-    const monthlyStats = await Sale.aggregate([
-      {
-        $match: {
-          fecha: { $gte: monthStart },
-          estado: 'completada'
-        }
-      },
+    // Evolución de los últimos 7 días
+    const sevenDaysStart = new Date(todayStart.getTime() - 6 * 24 * 60 * 60 * 1000);
+    const sevenDaysRaw = await Sale.aggregate([
+      { $match: { fecha: { $gte: sevenDaysStart, $lt: tomorrowStart }, estado: 'completada' } },
       { $unwind: '$items' },
       {
         $group: {
           _id: '$_id',
           totalFinal: { $first: '$totalFinal' },
+          fecha: { $first: '$fecha' },
           costoVenta: { $sum: { $multiply: ['$items.precioCompraHisto', '$items.cantidad'] } }
         }
       },
       {
         $group: {
-          _id: null,
-          totalVentas: { $sum: 1 },
-          montoTotal: { $sum: '$totalFinal' },
-          costoTotal: { $sum: '$costoVenta' }
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$fecha', timezone: 'America/Argentina/Buenos_Aires' } },
+          facturacion: { $sum: '$totalFinal' },
+          costo: { $sum: '$costoVenta' },
+          tickets: { $sum: 1 }
         }
-      }
+      },
+      { $addFields: { ganancia: { $subtract: ['$facturacion', '$costo'] } } },
+      {
+        $project: {
+          _id: 0,
+          fecha: '$_id',
+          facturacion: 1,
+          costo: 1,
+          tickets: 1,
+          ganancia: 1
+        }
+      },
+      { $sort: { fecha: 1 } }
     ]);
 
-    const mStats = monthlyStats[0] || { totalVentas: 0, montoTotal: 0, costoTotal: 0 };
+    const ultimos7Dias = [];
+    for (let i = 0; i < 7; i++) {
+      const day = new Date(sevenDaysStart.getTime() + i * 24 * 60 * 60 * 1000);
+      const fecha = day.toISOString().slice(0, 10);
+      const data = sevenDaysRaw.find((d) => d.fecha === fecha);
+      ultimos7Dias.push(data || { fecha, facturacion: 0, costo: 0, tickets: 0, ganancia: 0 });
+    }
+
+    // Últimas ventas
+    const ultimasVentas = await Sale.find({ estado: 'completada' })
+      .select('numeroTicket fecha totalFinal metodoPago empleado')
+      .populate('empleado', 'nombre')
+      .sort({ fecha: -1 })
+      .limit(6)
+      .lean();
 
     res.json({
-      ventasHoy: stats.totalVentas,
-      facturacionHoy: stats.montoTotal,
-      gananciaHoy,
+      hoy,
+      ayer,
+      mes,
+      mesAnterior,
+      metodosPagoHoy,
       topProducts: topToday,
       ventasPorHora,
-      mes: {
-        ventas: mStats.totalVentas,
-        facturacion: mStats.montoTotal,
-        ganancia: mStats.montoTotal - mStats.costoTotal
-      }
+      ultimos7Dias,
+      ultimasVentas
     });
   } catch (error) {
+    console.error('Error al generar resumen:', error);
     res.status(500).json({ message: 'Error al generar resumen' });
   }
 };

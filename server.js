@@ -31,7 +31,7 @@ app.use(cors({
   origin: (origin, callback) => {
     // permitir requests sin origin (como apps móviles o curl)
     if (!origin) return callback(null, true);
-    
+
     if (allowedOrigins.indexOf(origin) !== -1 || allowedOrigins.includes('*')) {
       callback(null, true);
     } else {
