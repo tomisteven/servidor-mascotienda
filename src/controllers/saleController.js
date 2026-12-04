@@ -42,6 +42,196 @@ const getSales = async (req, res) => {
   }
 };
 
+// Escapa caracteres especiales para búsquedas con regex
+const escapeRegex = (value = '') => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Construye el filtro compartido por el historial y la exportación
+const buildSalesMatch = ({ startDate, endDate, estado, metodoPago, q } = {}) => {
+  const match = {};
+
+  if (startDate || endDate) {
+    match.fecha = {};
+    if (startDate) {
+      const s = new Date(startDate);
+      if (String(startDate).length <= 10) s.setUTCHours(3, 0, 0, 0);
+      match.fecha.$gte = s;
+    }
+    if (endDate) {
+      const e = new Date(endDate);
+      if (String(endDate).length <= 10) e.setUTCHours(26, 59, 59, 999);
+      match.fecha.$lte = e;
+    }
+  }
+
+  if (estado && ['completada', 'anulada'].includes(estado)) match.estado = estado;
+  if (metodoPago && ['efectivo', 'tarjeta', 'transferencia'].includes(metodoPago)) {
+    match.metodoPago = metodoPago;
+  }
+  if (q && q.trim()) {
+    match.numeroTicket = { $regex: escapeRegex(q.trim()), $options: 'i' };
+  }
+
+  return match;
+};
+
+// @desc    Historial paginado de ventas con resumen del período
+// @route   GET /api/sales/history
+// @access  Private
+const getSalesHistory = async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(5, parseInt(req.query.limit, 10) || 25));
+    const match = buildSalesMatch(req.query);
+
+    const skip = (page - 1) * limit;
+
+    const [result] = await Sale.aggregate([
+      { $match: match },
+      { $sort: { fecha: -1, _id: -1 } },
+      {
+        $facet: {
+          sales: [
+            { $skip: skip },
+            { $limit: limit },
+            {
+              $project: {
+                numeroTicket: 1,
+                fecha: 1,
+                empleado: 1,
+                subtotal: 1,
+                descuento: 1,
+                totalFinal: 1,
+                metodoPago: 1,
+                estado: 1,
+                montoPagado: 1,
+                vuelto: 1,
+                notas: 1,
+                itemsCount: { $size: '$items' }
+              }
+            },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'empleado',
+                foreignField: '_id',
+                as: 'empleadoData'
+              }
+            },
+            {
+              $project: {
+                numeroTicket: 1,
+                fecha: 1,
+                subtotal: 1,
+                descuento: 1,
+                totalFinal: 1,
+                metodoPago: 1,
+                estado: 1,
+                montoPagado: 1,
+                vuelto: 1,
+                notas: 1,
+                itemsCount: 1,
+                empleado: {
+                  $ifNull: [{ $arrayElemAt: ['$empleadoData.nombre', 0] }, 'Desconocido']
+                }
+              }
+            }
+          ],
+          meta: [
+            {
+              $group: {
+                _id: null,
+                total: { $sum: 1 },
+                totalFacturado: {
+                  $sum: {
+                    $cond: [{ $eq: ['$estado', 'completada'] }, '$totalFinal', 0]
+                  }
+                },
+                anuladas: {
+                  $sum: { $cond: [{ $eq: ['$estado', 'anulada'] }, 1, 0] }
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]);
+
+    const meta = result?.meta?.[0] || { total: 0, totalFacturado: 0, anuladas: 0 };
+    const completadas = meta.total - meta.anuladas;
+
+    res.json({
+      sales: result?.sales || [],
+      pagination: {
+        page,
+        limit,
+        total: meta.total,
+        pages: Math.max(1, Math.ceil(meta.total / limit))
+      },
+      summary: {
+        totalVentas: meta.total,
+        completadas,
+        anuladas: meta.anuladas,
+        totalFacturado: meta.totalFacturado,
+        ticketPromedio: completadas > 0 ? meta.totalFacturado / completadas : 0
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error al obtener el historial de ventas' });
+  }
+};
+
+// @desc    Exportar todas las ventas filtradas (sin paginar)
+// @route   GET /api/sales/export
+// @access  Private
+const exportSales = async (req, res) => {
+  try {
+    const match = buildSalesMatch(req.query);
+
+    const sales = await Sale.aggregate([
+      { $match: match },
+      { $sort: { fecha: -1, _id: -1 } },
+      {
+        $project: {
+          numeroTicket: 1,
+          fecha: 1,
+          empleado: 1,
+          subtotal: 1,
+          descuento: 1,
+          totalFinal: 1,
+          metodoPago: 1,
+          estado: 1,
+          itemsCount: { $size: '$items' }
+        }
+      },
+      {
+        $lookup: {
+          from: 'users',
+          localField: 'empleado',
+          foreignField: '_id',
+          as: 'empleadoData'
+        }
+      },
+      {
+        $project: {
+          numeroTicket: 1,
+          fecha: 1,
+          subtotal: 1,
+          descuento: 1,
+          totalFinal: 1,
+          metodoPago: 1,
+          estado: 1,
+          itemsCount: 1,
+          empleado: { $ifNull: [{ $arrayElemAt: ['$empleadoData.nombre', 0] }, 'Desconocido'] }
+        }
+      }
+    ]);
+
+    res.json(sales);
+  } catch (error) {
+    res.status(500).json({ message: 'Error al exportar las ventas' });
+  }
+};
+
 // @desc    Obtener venta por ID
 // @route   GET /api/sales/:id
 // @access  Private
@@ -276,6 +466,8 @@ const cancelSale = async (req, res) => {
 
 module.exports = {
   getSales,
+  getSalesHistory,
+  exportSales,
   getSaleById,
   createSale,
   cancelSale
